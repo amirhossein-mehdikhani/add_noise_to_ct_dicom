@@ -17,6 +17,7 @@ from typing import Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pydicom
+from pydicom.uid import ExplicitVRLittleEndian
 from tqdm import tqdm
 
 
@@ -309,8 +310,14 @@ def process_one_file(
         return False, reason
 
     transfer_syntax = getattr(getattr(ds, "file_meta", None), "TransferSyntaxUID", None)
-    if transfer_syntax is not None and transfer_syntax.is_compressed:
-        return False, f"compressed_transfer_syntax={transfer_syntax}"
+    source_was_compressed = bool(transfer_syntax is not None and transfer_syntax.is_compressed)
+
+    if source_was_compressed:
+        # Decode compressed pixel data if a compatible handler is installed.
+        try:
+            ds.decompress()
+        except Exception as exc:  # noqa: BLE001
+            return False, f"compressed_decode_failed: {exc}"
 
     try:
         pixel = ds.pixel_array
@@ -341,13 +348,25 @@ def process_one_file(
 
     ds.PixelData = stored_noisy.tobytes()
 
+    # If source was compressed, we now hold uncompressed PixelData bytes.
+    # Ensure transfer syntax reflects that before saving.
+    if source_was_compressed:
+        if not hasattr(ds, "file_meta") or ds.file_meta is None:
+            ds.file_meta = pydicom.dataset.FileMetaDataset()
+        ds.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+
     noisy_out_path.parent.mkdir(parents=True, exist_ok=True)
     if noisy_out_path.exists() and not cfg.overwrite:
         return False, "output_exists"
 
     try:
         # Keep original writing behavior while using the non-deprecated API.
-        ds.save_as(str(noisy_out_path), enforce_file_format=False)
+        save_kwargs = {"enforce_file_format": False}
+        ts_uid = getattr(getattr(ds, "file_meta", None), "TransferSyntaxUID", None)
+        if ts_uid is not None:
+            save_kwargs["implicit_vr"] = bool(ts_uid.is_implicit_VR)
+            save_kwargs["little_endian"] = bool(ts_uid.is_little_endian)
+        ds.save_as(str(noisy_out_path), **save_kwargs)
     except Exception as exc:  # noqa: BLE001
         return False, f"save_failed: {exc}"
 
@@ -385,6 +404,7 @@ def process_dataset(cfg: ProcessingConfig) -> None:
     stats = {
         "total": len(files),
         "processed": 0,
+        "already_exists": 0,
         "skipped": 0,
         "errors": 0,
     }
@@ -395,6 +415,12 @@ def process_dataset(cfg: ProcessingConfig) -> None:
                 rel_path = src_path.relative_to(cfg.input_dir)
                 noisy_out = noisy_root / rel_path
                 clean_out = (clean_root / rel_path) if clean_root is not None else None
+
+                # Fast-path skip when output already exists and overwrite is disabled.
+                if noisy_out.exists() and not cfg.overwrite:
+                    stats["already_exists"] += 1
+                    pbar.update(1)
+                    continue
 
                 file_seed = int(base_rng.integers(0, np.iinfo(np.uint32).max, dtype=np.uint32))
                 file_rng = np.random.default_rng(file_seed)
@@ -412,16 +438,20 @@ def process_dataset(cfg: ProcessingConfig) -> None:
                 else:
                     if reason.startswith("save_failed") or reason.startswith("read_failed"):
                         stats["errors"] += 1
+                    elif reason == "output_exists":
+                        stats["already_exists"] += 1
                     else:
                         stats["skipped"] += 1
-                    LOGGER.warning("Skipped %s (%s)", src_path, reason)
+                    if reason != "output_exists":
+                        LOGGER.warning("Skipped %s (%s)", src_path, reason)
 
                 pbar.update(1)
 
     LOGGER.info(
-        "Done. total=%d processed=%d skipped=%d errors=%d",
+        "Done. total=%d processed=%d already_exists=%d skipped=%d errors=%d",
         stats["total"],
         stats["processed"],
+        stats["already_exists"],
         stats["skipped"],
         stats["errors"],
     )

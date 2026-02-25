@@ -31,6 +31,12 @@ Production-ready Python pipeline to generate synthetic noisy CT DICOM slices fro
 python3 -m pip install -r requirements.txt
 ```
 
+For compressed DICOM transfer syntaxes (e.g., JPEG Lossless `1.2.840.10008.1.2.4.70`), install a pixel data decoder:
+
+```bash
+python3 -m pip install pylibjpeg pylibjpeg-libjpeg
+```
+
 ## Basic usage
 
 ```bash
